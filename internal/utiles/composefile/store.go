@@ -186,6 +186,60 @@ func (s *Store) Read(name string) (string, error) {
 	return string(content), nil
 }
 
+// SaveAdoptionFile publishes a validated Compose file without replacing an existing path.
+// env supplies values for the ${DC_ADOPT_...} references (stacks/.env plus the
+// source container environment); they are used for validation only and never persisted.
+func (s *Store) SaveAdoptionFile(name, content string, env map[string]string) error {
+	if !isExecutableFilename(name) {
+		return errors.New("采纳需要单层 .yml 或 .yaml 文件名")
+	}
+	merged := s.loadDotenv()
+	for key, value := range env {
+		if _, exists := merged[key]; !exists {
+			merged[key] = value
+		}
+	}
+	for _, key := range adoptionVariables(content) {
+		if _, ok := merged[key]; !ok {
+			return fmt.Errorf("缺少采纳变量 %s，请在 stacks/.env 中配置", key)
+		}
+	}
+	if err := validateWithEnv(content, merged); err != nil {
+		// Loader errors can include values expanded from the environment.
+		return errors.New("生成的 Compose 文件未通过校验，请检查预览配置及环境变量")
+	}
+	file, err := s.resolve(name)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureDir(); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(file), ".adopt-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(content)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err := errors.Join(err, closeErr); err != nil {
+		return err
+	}
+	if err := os.Link(tmp.Name(), file); err != nil {
+		return err
+	}
+	_ = s.appendHistoryLocked(Version{
+		Filename: name, Size: int64(len(content)), CreatedAt: time.Now().Format(historyTimeLayout), Action: "create",
+	})
+	return nil
+}
+
 // Save 写入文件。compose 文件写入前会做结构校验，并把旧内容备份一份。
 // 返回是否为新建文件。
 func (s *Store) Save(name, content string) (bool, error) {
@@ -324,6 +378,40 @@ func (s *Store) ListTrash() ([]TrashItem, error) {
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].DeletedAt > items[j].DeletedAt })
 	return items, nil
+}
+
+// PurgeTrash 清空回收站；olderThan>0 时只清理早于该时长的条目（按文件修改时间）。
+// 返回实际删除的文件名列表。
+func (s *Store) PurgeTrash(olderThan time.Duration) ([]string, error) {
+	dir := filepath.Join(s.dir, trashDirName)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+	removed := make([]string, 0, len(entries))
+	now := time.Now()
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if olderThan > 0 {
+			info, err := entry.Info()
+			if err != nil || now.Sub(info.ModTime()) < olderThan {
+				continue
+			}
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+			return removed, err
+		}
+		removed = append(removed, entry.Name())
+	}
+	return removed, nil
 }
 
 // Restore 从回收站恢复

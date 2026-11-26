@@ -91,7 +91,10 @@ type JobResult struct {
 	Success  bool   `json:"success"`
 	Output   string `json:"output"`
 	// Steps 结构化的过程记录，便于界面按阶段展示；为空时客户端回退到 Output
-	Steps      []JobStep `json:"steps,omitempty"`
+	Steps []JobStep `json:"steps,omitempty"`
+	// Hints 补充可操作的失败原因（地址池耗尽、容器名冲突、端口占用）。
+	// 原始 Output 始终保留，孤儿容器提示只留在 Output 中。
+	Hints      []string  `json:"hints,omitempty"`
 	FinishedAt time.Time `json:"finishedAt"`
 	// Status is optional for legacy watchers; interrupted means outcome is unknown.
 	Status JobStatus `json:"status,omitempty"`
@@ -112,6 +115,7 @@ type Executor struct {
 	workDir    string
 	queueDir   string
 	resultDir  string
+	store      *Store
 	maxPending int
 	// maxOutput 限制回写结果的输出长度，避免异常输出撑爆响应
 	maxOutput int
@@ -134,14 +138,20 @@ type Executor struct {
 }
 
 func NewExecutor(workDir string) *Executor {
+	store := NewStore(workDir)
+	workDir = store.Dir()
 	return &Executor{
 		workDir:    workDir,
 		queueDir:   filepath.Join(workDir, QueueDirName),
 		resultDir:  filepath.Join(workDir, ResultDirName),
+		store:      store,
 		maxPending: 16,
 		maxOutput:  8 * 1024,
 	}
 }
+
+// Store 返回与执行器同目录的 compose 文件存储，供 API 共用同一把文件锁。
+func (e *Executor) Store() *Store { return e.store }
 
 // WithDockerClient 注入 docker client，用于精确识别容器归属。
 // 不注入时跳过孤儿清理，宁可留下孤儿容器也不误删。
@@ -230,6 +240,7 @@ func (e *Executor) Result(id string) (JobResult, bool, error) {
 	if err := json.Unmarshal(content, &result); err != nil {
 		return JobResult{}, false, fmt.Errorf("解析执行结果失败: %w", err)
 	}
+	attachDiagnostics(&result)
 	if len(result.Output) > e.maxOutput {
 		result.Output = result.Output[:e.maxOutput] + "\n...(已截断)"
 	}
@@ -262,6 +273,7 @@ func (e *Executor) Recent(limit int) ([]JobResult, error) {
 		if json.Unmarshal(content, &result) != nil {
 			continue
 		}
+		attachDiagnostics(&result)
 		if len(result.Output) > 2000 {
 			result.Output = result.Output[:2000] + "..."
 		}
@@ -474,6 +486,7 @@ func (e *Executor) claimAndRun(ctx context.Context, id string) {
 		result.Steps = append([]JobStep{{Stage: "fingerprint", Status: "warning",
 			Message: "文件在投递后、执行前被修改：任务指纹对应投递时内容，本次实际执行的是当前文件内容"}}, result.Steps...)
 	}
+	attachDiagnostics(&result)
 	if len(result.Output) > e.maxOutput {
 		result.Output = result.Output[:e.maxOutput] + "\n...(已截断)"
 	}
@@ -739,6 +752,10 @@ func (e *Executor) pruneResults() {
 // isExecutableFilename 任务只允许执行单层 .yml/.yaml 文件。
 func isExecutableFilename(name string) bool {
 	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	// 拒绝 "-" 开头，杜绝文件名伪装成 docker compose 的命令行参数。
+	if strings.HasPrefix(name, "-") {
 		return false
 	}
 	if strings.HasPrefix(name, ".") {

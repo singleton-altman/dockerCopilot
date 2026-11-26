@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"time"
 
 	"github.com/onlyLTY/dockerCopilot/internal/svc"
 	"github.com/onlyLTY/dockerCopilot/internal/types"
@@ -258,6 +259,20 @@ func (l *Logic) Trash() (resp *types.Resp, err error) {
 	resp.Code = 200
 	resp.Msg = "success"
 	resp.Data = map[string]interface{}{"items": items}
+	return resp, nil
+}
+
+// PurgeTrash 清空 compose 回收站（olderThan>0 时只清理过期条目）。
+func (l *Logic) PurgeTrash(olderThan time.Duration) (resp *types.Resp, err error) {
+	resp = &types.Resp{}
+	removed, err := l.svcCtx.ComposeStore.PurgeTrash(olderThan)
+	if err != nil {
+		resp.Code, resp.Msg = 500, err.Error()
+		resp.Data = map[string]interface{}{}
+		return resp, nil
+	}
+	resp.Code, resp.Msg = 200, "success"
+	resp.Data = map[string]interface{}{"removed": removed, "count": len(removed)}
 	return resp, nil
 }
 

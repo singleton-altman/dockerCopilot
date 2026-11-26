@@ -15,10 +15,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/onlyLTY/dockerCopilot/internal/audit"
 	"github.com/onlyLTY/dockerCopilot/internal/config"
 	"github.com/onlyLTY/dockerCopilot/internal/handler"
 	"github.com/onlyLTY/dockerCopilot/internal/mcp"
 	"github.com/onlyLTY/dockerCopilot/internal/svc"
+	"github.com/onlyLTY/dockerCopilot/internal/taskcenter"
 	"github.com/onlyLTY/dockerCopilot/internal/utiles"
 	"github.com/onlyLTY/dockerCopilot/internal/utiles/logoshare"
 	"github.com/robfig/cron/v3"
@@ -74,6 +76,17 @@ func main() {
 		}))
 	defer server.Stop()
 	ctx := svc.NewServiceContext(c)
+	// 清理历史遗留的自更新迁移器容器（已退出的删除，运行中的跳过）
+	utiles.CleanupSelfMigrators(ctx)
+	// 远程版本后台缓存刷新：/api/version?type=remote 不再阻塞在境外请求上
+	utiles.StartRemoteVersionRefresher(context.Background())
+	// 回收站只保留 30 天内的软删除文件，避免无限堆积
+	if removed, err := ctx.ComposeStore.PurgeTrash(30 * 24 * time.Hour); err != nil {
+		logx.Errorf("清理过期 compose 回收站失败: %v", err)
+	} else if len(removed) > 0 {
+		logx.Infof("已清理 %d 个过期的 compose 回收站文件", len(removed))
+	}
+	server.Use(rest.ToMiddleware(audit.Middleware(ctx.Audit)))
 
 	// 启动关注仓库的发布监控（后台定时检查）
 	ctx.ReleaseWatcher.Start()
@@ -151,6 +164,23 @@ export const customImageLogos = {
 		}
 	})
 	handler.RegisterHandlers(server, ctx)
+	server.AddRoutes([]rest.Route{
+		{
+			Method:  http.MethodGet,
+			Path:    "/tasks",
+			Handler: taskcenter.Handler(ctx),
+		},
+		{
+			Method:  http.MethodGet,
+			Path:    "/events",
+			Handler: taskcenter.StreamHandler(ctx, ctx.Events),
+		},
+		{
+			Method:  http.MethodGet,
+			Path:    "/audit",
+			Handler: audit.Handler(ctx.Audit),
+		},
+	}, rest.WithJwt(ctx.Config.Auth.AccessSecret), rest.WithPrefix("/api"))
 	// 跨端共享 logo 配置：运行时从可配置 URL 拉取增量包并与内置包合并下发；
 	// 拉取失败回退内置包，未配置 LOGO_SHARE_URL 时功能关闭。
 	logoShare := logoshare.New(os.Getenv("LOGO_SHARE_URL"))

@@ -44,6 +44,16 @@ func (l *UpdateLogic) Update(req *types.ContainerUpdateReq) (resp *types.Resp, e
 				l.Errorf("Recovered from panic in UpdateContainer: %v", r)
 			}
 		}()
+		// 目标容器是 DC 自身时不能走常规更新：停旧容器会连带杀死更新进程
+		//（更新进程就跑在被更新的容器里），NAS 上多次「服务重启，更新未完成」
+		// 皆源于此。改走迁移器安全交换，结果以服务重启后的对账为准。
+		if utiles.IsSelfContainer(l.svcCtx, rec.OriginalID) {
+			l.Infof("检测到自更新目标 %s，改用迁移器安全交换", rec.OriginalID[:12])
+			if err := utiles.UpdateSelfViaMigrator(l.svcCtx, rec, delOldContainer); err != nil {
+				l.Errorf("Error in UpdateSelfViaMigrator: %v", err)
+			}
+			return
+		}
 		if err := utiles.UpdateContainer(l.svcCtx, rec, delOldContainer); err != nil {
 			l.Errorf("Error in UpdateContainer: %v", err)
 		}

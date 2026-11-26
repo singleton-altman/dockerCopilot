@@ -327,6 +327,44 @@ func summarizeSingle(action Action, output string, success bool, buildable map[s
 	return []JobStep{step}
 }
 
+// diagnoseOutput identifies Docker errors that call for an operator action.
+// Compose's orphan warning stays in Output and does not create a summary step.
+func diagnoseOutput(output string) []string {
+	var hints []string
+	if strings.Contains(output, "could not find an available, non-overlapping IPv4 address pool") ||
+		strings.Contains(output, "all predefined address pools have been fully subnetted") {
+		hints = append(hints, "Docker 默认地址池已耗尽或没有不重叠的网段。请在 GET /api/networks/orphans 查看候选网络，确认无业务依赖后清理，或调整 Docker 地址池再试。")
+	}
+	if strings.Contains(output, "is already in use by container") {
+		hints = append(hints, "容器名冲突。请核对同名容器的归属，再调整 container_name 或通过原项目管理器处理；独立容器也可先预览采纳配置。")
+	}
+	if strings.Contains(output, "port is already allocated") || strings.Contains(output, "address already in use") {
+		hints = append(hints, "宿主机端口已被占用。请核对占用进程或容器，或调整 Compose 的宿主机端口。")
+	}
+	return hints
+}
+
+// attachDiagnostics also uses Steps so clients with the existing result schema
+// can display the explanation. It is safe to call when reading older results.
+func attachDiagnostics(result *JobResult) {
+	if result.Success || result.Status == StatusInterrupted {
+		return
+	}
+	if len(result.Hints) == 0 {
+		result.Hints = diagnoseOutput(result.Output)
+	}
+	if len(result.Hints) == 0 {
+		return
+	}
+	message := strings.Join(result.Hints, " ")
+	for _, step := range result.Steps {
+		if step.Stage == "result" && step.Message == message {
+			return
+		}
+	}
+	result.Steps = append(result.Steps, JobStep{Stage: "result", Status: "warning", Message: message})
+}
+
 // sortSteps 保证阶段顺序稳定（pull 在 up 之前）。
 func sortSteps(steps []JobStep) {
 	rank := func(stage string) int {

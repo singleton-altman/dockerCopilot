@@ -134,3 +134,25 @@ type VersionReq struct {
 type GetNewImageReq struct {
 	ImageNameAndTag string `json:"image_name_and_tag"`
 }
+
+// CleanNetworksReq 清理孤儿网络时指定要删除的网络 ID。
+type CleanNetworksReq struct {
+	IDs []string `json:"ids"`
+}
+
+// PruneImagesReq 批量清理未使用镜像。
+// DryRun=true 只返回将要删除的镜像清单，不实际删除。
+// DanglingOnly=true 仅清理 <none>:<none> 悬空镜像；否则清理所有未被容器引用的镜像。
+type PruneImagesReq struct {
+	DryRun       bool `json:"dryRun"`
+	DanglingOnly bool `json:"danglingOnly"`
+}
+
+// AdoptContainerReq 把已有容器采纳为 compose 栈。
+// switch=false（默认）只生成配置预览；switch=true 写盘并投递部署任务，
+// 旧容器会先改名为 <name>-adopt-bak-<ts> 保留，失败可回滚。
+type AdoptContainerReq struct {
+	IdReq
+	Filename string `json:"filename,optional"`
+	Switch   bool   `json:"switch,optional"`
+}

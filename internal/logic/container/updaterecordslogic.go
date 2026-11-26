@@ -20,6 +20,8 @@ type UpdateRecordView struct {
 	Status          string `json:"status"`
 	Error           string `json:"error,omitempty"`
 	CanCancel       bool   `json:"canCancel"`
+	CanRollback     bool   `json:"canRollback"`
+	RolledBackAt    string `json:"rolledBackAt,omitempty"`
 	CreatedAt       string `json:"createdAt"`
 	UpdatedAt       string `json:"updatedAt"`
 }
@@ -49,6 +51,8 @@ func (l *UpdatesLogic) List() (resp *types.Resp, err error) {
 			Status:          rec.Status,
 			Error:           rec.Error,
 			CanCancel:       rec.Status == module.StatusRunning,
+			CanRollback:     rec.Status == module.StatusSucceeded && rec.RenamedTo != "",
+			RolledBackAt:    rolledBackAt(rec),
 			CreatedAt:       rec.CreatedAt.Format("2006-01-02 15:04:05"),
 			UpdatedAt:       rec.UpdatedAt.Format("2006-01-02 15:04:05"),
 		})
@@ -59,10 +63,48 @@ func (l *UpdatesLogic) List() (resp *types.Resp, err error) {
 	return resp, nil
 }
 
+func rolledBackAt(rec module.ContainerUpdateRecord) string {
+	if rec.RolledBackAt.IsZero() {
+		return ""
+	}
+	return rec.RolledBackAt.Format("2006-01-02 15:04:05")
+}
+
 type CancelLogic struct {
 	logx.Logger
 	ctx    context.Context
 	svcCtx *svc.ServiceContext
+}
+
+type RollbackLogic struct {
+	logx.Logger
+	ctx    context.Context
+	svcCtx *svc.ServiceContext
+}
+
+func NewRollbackLogic(ctx context.Context, svcCtx *svc.ServiceContext) *RollbackLogic {
+	return &RollbackLogic{Logger: logx.WithContext(ctx), ctx: ctx, svcCtx: svcCtx}
+}
+
+// Rollback 使用更新前保留的旧容器替换当前容器。新容器改名保留，不自动删除。
+func (l *RollbackLogic) Rollback(req *types.IdReq) (resp *types.Resp, err error) {
+	resp = &types.Resp{}
+	rec, rollbackErr := utiles.RollbackLatestUpdate(l.svcCtx, req.Id)
+	if rollbackErr != nil {
+		resp.Code = 400
+		resp.Msg = rollbackErr.Error()
+		resp.Data = map[string]any{}
+		return resp, nil
+	}
+	resp.Code = 0
+	resp.Msg = "已回滚到更新前版本"
+	resp.Data = map[string]any{
+		"id":             rec.ID,
+		"containerName":  rec.ContainerName,
+		"rolledBackAt":   rec.RolledBackAt.Format("2006-01-02 15:04:05"),
+		"newContainerId": rec.RolledBackNewContainerID,
+	}
+	return resp, nil
 }
 
 func NewCancelLogic(ctx context.Context, svcCtx *svc.ServiceContext) *CancelLogic {

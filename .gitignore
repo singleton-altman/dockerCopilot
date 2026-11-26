@@ -41,3 +41,6 @@ __pycache__/
 # 本地自测：Docker 构建上下文与临时数据
 /dc-back/
 /.local-test/
+
+# 本地安全扫描产物
+/.mimosa/
