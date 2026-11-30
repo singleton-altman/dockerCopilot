@@ -24,9 +24,11 @@ func NewConfigAPI(manager *Manager) *ConfigAPI {
 func (api *ConfigAPI) response() map[string]interface{} {
 	cfg := api.manager.Current()
 	return map[string]interface{}{
-		"enabled":   cfg.Enabled,
-		"accessKey": cfg.AccessKey,
-		"endpoint":  mcpEndpointPath,
+		"enabled":      cfg.Enabled,
+		"accessKey":    cfg.AccessKey,
+		"endpoint":     mcpEndpointPath,
+		"toolPolicy":   cfg.ToolPolicy,
+		"allowedTools": cfg.AllowedTools,
 	}
 }
 
@@ -43,8 +45,10 @@ func (api *ConfigAPI) GetHandler() http.HandlerFunc {
 }
 
 type mcpConfigReq struct {
-	Enabled   bool   `json:"enabled"`
-	AccessKey string `json:"accessKey"`
+	Enabled      bool     `json:"enabled"`
+	AccessKey    string   `json:"accessKey"`
+	ToolPolicy   string   `json:"toolPolicy,optional"`
+	AllowedTools []string `json:"allowedTools,optional"`
 }
 
 // UpdateHandler POST /api/mcp/config：更新开关与密钥，
@@ -60,7 +64,12 @@ func (api *ConfigAPI) UpdateHandler() http.HandlerFunc {
 			})
 			return
 		}
-		if err := api.manager.Update(req.Enabled, req.AccessKey); err != nil {
+		if err := api.manager.UpdatePolicy(
+			req.Enabled,
+			req.AccessKey,
+			req.ToolPolicy,
+			req.AllowedTools,
+		); err != nil {
 			httpx.OkJsonCtx(r.Context(), w, map[string]interface{}{
 				"code": 400,
 				"msg":  err.Error(),

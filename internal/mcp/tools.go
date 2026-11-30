@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 
 	composelogic "github.com/onlyLTY/dockerCopilot/internal/logic/composefile"
 	containerlogic "github.com/onlyLTY/dockerCopilot/internal/logic/container"
 	imagelogic "github.com/onlyLTY/dockerCopilot/internal/logic/image"
+	networklogic "github.com/onlyLTY/dockerCopilot/internal/logic/network"
 	"github.com/onlyLTY/dockerCopilot/internal/svc"
 	"github.com/onlyLTY/dockerCopilot/internal/types"
 
@@ -67,6 +70,24 @@ func (r *Registry) Tools() []Tool {
 			Description: "重启指定容器。",
 			InputSchema: objectSchema(map[string]any{"id": stringProp("容器 ID 或名称")}, "id"),
 			Annotations: mutateAnnotations(false),
+		},
+		{
+			Name:        "remove_container",
+			Title:       "删除容器",
+			Description: "删除指定容器。仅允许删除已停止、非 compose 纳管且非 Docker Copilot 自身的容器。",
+			InputSchema: objectSchema(map[string]any{"id": stringProp("容器 ID 或名称")}, "id"),
+			Annotations: mutateAnnotations(true),
+		},
+		{
+			Name:        "adopt_container",
+			Title:       "采纳为 compose 栈",
+			Description: "按容器现有配置生成 compose 服务定义。switch=false（默认）只返回预览；switch=true 会写盘、把旧容器改名为备份后投递 up 任务。",
+			InputSchema: objectSchema(map[string]any{
+				"id":       stringProp("容器 ID 或名称"),
+				"filename": stringProp("目标 compose 文件名（可选，默认 <服务名>.yml）"),
+				"switch":   map[string]any{"type": "boolean", "description": "是否立即切换（默认 false）", "default": false},
+			}, "id"),
+			Annotations: mutateAnnotations(true),
 		},
 		{
 			Name:        "list_images",
@@ -138,7 +159,102 @@ func (r *Registry) Tools() []Tool {
 			InputSchema: objectSchema(nil),
 			Annotations: readOnlyAnnotations(),
 		},
+		{
+			Name:        "purge_compose_trash",
+			Title:       "清空 compose 回收站",
+			Description: "清空 compose 回收站。olderThanHours>0 时仅清理过期条目；默认全部清空，不可恢复。",
+			InputSchema: objectSchema(map[string]any{
+				"olderThanHours": map[string]any{"type": "integer", "description": "仅清理早于该小时数的条目，0=全部", "default": 0},
+			}),
+			Annotations: mutateAnnotations(true),
+		},
+		{
+			Name:        "list_orphan_networks",
+			Title:       "列出孤儿网络",
+			Description: "列出未被任何容器使用的 Docker 网络（默认 bridge/host/none 除外）。",
+			InputSchema: objectSchema(nil),
+			Annotations: readOnlyAnnotations(),
+		},
+		{
+			Name:        "clean_orphan_networks",
+			Title:       "清理孤儿网络",
+			Description: "清理指定的孤儿网络（会再次确认无容器连接）。",
+			InputSchema: objectSchema(map[string]any{
+				"ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "网络 ID 列表"},
+			}, "ids"),
+			Annotations: mutateAnnotations(true),
+		},
+		{
+			Name:        "prune_images",
+			Title:       "批量清理镜像",
+			Description: "批量清理未被容器使用的镜像。dryRun=true 只返回清单；danglingOnly=true 仅清理悬空镜像。",
+			InputSchema: objectSchema(map[string]any{
+				"dryRun":       map[string]any{"type": "boolean", "description": "只预览不删除", "default": true},
+				"danglingOnly": map[string]any{"type": "boolean", "description": "仅清理 <none> 悬空镜像", "default": false},
+			}),
+			Annotations: mutateAnnotations(true),
+		},
 	}
+}
+
+func (r *Registry) FilterToolsByPolicy(
+	tools []Tool,
+	toolPolicy string,
+	allowedTools []string,
+) []Tool {
+	allowed := make(map[string]struct{}, len(allowedTools))
+	for _, name := range allowedTools {
+		allowed[name] = struct{}{}
+	}
+	filtered := make([]Tool, 0, len(tools))
+	for _, tool := range tools {
+		if !toolAllowedByPolicy(tool.Name, toolPolicy, allowed) {
+			continue
+		}
+		filtered = append(filtered, tool)
+	}
+	return filtered
+}
+
+func (r *Registry) ToolAllowed(
+	name string,
+	toolPolicy string,
+	allowedTools []string,
+) bool {
+	allowed := make(map[string]struct{}, len(allowedTools))
+	for _, allowedName := range allowedTools {
+		allowed[allowedName] = struct{}{}
+	}
+	return toolAllowedByPolicy(name, toolPolicy, allowed)
+}
+
+func toolAllowedByPolicy(
+	name string,
+	toolPolicy string,
+	allowed map[string]struct{},
+) bool {
+	switch toolPolicy {
+	case ToolPolicyReadOnly:
+		_, allowed := readOnlyToolNames[name]
+		return allowed
+	case ToolPolicyAllowlist:
+		_, ok := allowed[name]
+		return ok
+	default:
+		return true
+	}
+}
+
+var readOnlyToolNames = map[string]struct{}{
+	"list_containers":       {},
+	"container_logs":        {},
+	"list_images":           {},
+	"list_compose_files":    {},
+	"read_compose_file":     {},
+	"validate_compose_file": {},
+	"get_compose_job":     {},
+	"compose_history":     {},
+	"list_orphan_networks": {},
 }
 
 // Call 执行工具并返回文本结果。
@@ -162,7 +278,7 @@ func (r *Registry) Call(ctx context.Context, name string, args map[string]any) *
 		resp, err := containerlogic.NewLogsLogic(ctx, r.svcCtx).Logs(req)
 		return jsonOrError(resp, err)
 
-	case "start_container", "stop_container", "restart_container":
+	case "start_container", "stop_container", "restart_container", "remove_container":
 		id, err := requireString(args, "id")
 		if err != nil {
 			return ErrorResult(err.Error())
@@ -177,7 +293,23 @@ func (r *Registry) Call(ctx context.Context, name string, args map[string]any) *
 			resp, err = containerlogic.NewStopLogic(ctx, r.svcCtx).Stop(req)
 		case "restart_container":
 			resp, err = containerlogic.NewRestartLogic(ctx, r.svcCtx).Restart(req)
+		case "remove_container":
+			resp, err = containerlogic.NewRemoveLogic(ctx, r.svcCtx).Remove(req)
 		}
+		return jsonOrError(resp, err)
+
+	case "adopt_container":
+		id, err := requireString(args, "id")
+		if err != nil {
+			return ErrorResult(err.Error())
+		}
+		req := &types.AdoptContainerReq{
+			IdReq:    types.IdReq{Id: id},
+			Filename: stringArg(args, "filename"),
+			Switch:   boolArg(args, "switch"),
+		}
+		logx.Infof("mcp: adopt_container id=%s switch=%t", id, req.Switch)
+		resp, err := containerlogic.NewAdoptLogic(ctx, r.svcCtx).Adopt(req)
 		return jsonOrError(resp, err)
 
 	case "list_images":
@@ -194,6 +326,15 @@ func (r *Registry) Call(ctx context.Context, name string, args map[string]any) *
 			return ErrorResult(err.Error())
 		}
 		resp, err := composelogic.NewLogic(ctx, r.svcCtx).Read(&types.ComposeReadReq{Filename: filename})
+		if err == nil && resp != nil && isDotenvLike(filename) {
+			// dotenv 里通常是密钥明文；MCP 面向 AI 客户端，返回时只保留键名与结构，
+			// 值统一脱敏，避免密钥进入对话上下文或被模型复述。
+			if data, ok := resp.Data.(map[string]interface{}); ok {
+				if content, ok := data["content"].(string); ok {
+					data["content"] = maskDotenvSecrets(content)
+				}
+			}
+		}
 		return jsonOrError(resp, err)
 
 	case "write_compose_file":
@@ -255,9 +396,74 @@ func (r *Registry) Call(ctx context.Context, name string, args map[string]any) *
 		resp, err := composelogic.NewLogic(ctx, r.svcCtx).History()
 		return jsonOrError(resp, err)
 
+	case "purge_compose_trash":
+		hours := intArg(args, "olderThanHours", 0)
+		logx.Infof("mcp: purge_compose_trash olderThanHours=%d", hours)
+		resp, err := composelogic.NewLogic(ctx, r.svcCtx).PurgeTrash(time.Duration(hours) * time.Hour)
+		return jsonOrError(resp, err)
+
+	case "list_orphan_networks":
+		resp, err := networklogic.NewLogic(ctx, r.svcCtx).List()
+		return jsonOrError(resp, err)
+
+	case "clean_orphan_networks":
+		ids := stringArrayArg(args, "ids")
+		if len(ids) == 0 {
+			return ErrorResult("缺少参数 ids")
+		}
+		logx.Infof("mcp: clean_orphan_networks ids=%d", len(ids))
+		resp, err := networklogic.NewLogic(ctx, r.svcCtx).Clean(&types.CleanNetworksReq{IDs: ids})
+		return jsonOrError(resp, err)
+
+	case "prune_images":
+		req := &types.PruneImagesReq{
+			DryRun:       boolArgDefault(args, "dryRun", true),
+			DanglingOnly: boolArg(args, "danglingOnly"),
+		}
+		logx.Infof("mcp: prune_images dryRun=%t danglingOnly=%t", req.DryRun, req.DanglingOnly)
+		resp, err := imagelogic.NewPruneLogic(ctx, r.svcCtx).Prune(req)
+		return jsonOrError(resp, err)
+
 	default:
 		return ErrorResult(fmt.Sprintf("未知工具：%s", name))
 	}
+}
+
+// isDotenvLike 判断文件名是否为 dotenv（.env 或 .env.<后缀>）。
+func isDotenvLike(name string) bool {
+	name = strings.TrimSpace(name)
+	return name == ".env" || strings.HasPrefix(name, ".env.")
+}
+
+var dotenvSecretKeyRe = regexp.MustCompile(`(?i)(password|passwd|pwd|secret|token|api_key|apikey|access_key|auth)`)
+
+// maskDotenvSecrets 对 dotenv 文本中"疑似密钥"的赋值行做值脱敏：
+// 键名保留、值替换为固定掩码，注释行与普通行原样透传。
+// MCP 面向 AI 客户端，这样密钥不会进入对话上下文；值仍可通过 write_compose_file 更新。
+func maskDotenvSecrets(content string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			b.WriteString(line)
+			b.WriteString("\n")
+			continue
+		}
+		eq := strings.Index(line, "=")
+		if eq <= 0 {
+			b.WriteString(line)
+			b.WriteString("\n")
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		if dotenvSecretKeyRe.MatchString(key) {
+			b.WriteString(key + "=******\n")
+			continue
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 // jsonOrError 把 logic 的 (Resp, error) 统一成工具结果。
@@ -343,4 +549,32 @@ func boolArg(args map[string]any, key string) bool {
 	}
 	value, _ := args[key].(bool)
 	return value
+}
+
+func boolArgDefault(args map[string]any, key string, fallback bool) bool {
+	if args == nil {
+		return fallback
+	}
+	value, ok := args[key].(bool)
+	if !ok {
+		return fallback
+	}
+	return value
+}
+
+func stringArrayArg(args map[string]any, key string) []string {
+	if args == nil {
+		return nil
+	}
+	raw, ok := args[key].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

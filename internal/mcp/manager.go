@@ -12,9 +12,17 @@ import (
 // RuntimeConfig MCP 运行时配置：开关与访问密钥。
 // 热更新（atomic 指针替换），Handler 每次请求读取最新值，无需重启。
 type RuntimeConfig struct {
-	Enabled   bool   `json:"enabled"`
-	AccessKey string `json:"accessKey"`
+	Enabled      bool     `json:"enabled"`
+	AccessKey    string   `json:"accessKey"`
+	ToolPolicy   string   `json:"toolPolicy"`
+	AllowedTools []string `json:"allowedTools"`
 }
+
+const (
+	ToolPolicyAll       = "all"
+	ToolPolicyReadOnly  = "read_only"
+	ToolPolicyAllowlist = "allowlist"
+)
 
 // Manager 管理 MCP 运行时配置：内存原子态 + /data 持久化。
 type Manager struct {
@@ -33,8 +41,10 @@ func NewManager(path, envEnabled, envAccessKey string) *Manager {
 	cfg := m.load()
 	if cfg == nil {
 		cfg = &RuntimeConfig{
-			Enabled:   envEnabled == "true",
-			AccessKey: strings.TrimSpace(envAccessKey),
+			Enabled:      envEnabled == "true",
+			AccessKey:    strings.TrimSpace(envAccessKey),
+			ToolPolicy:   ToolPolicyAll,
+			AllowedTools: []string{},
 		}
 		if cfg.AccessKey == "" {
 			cfg.Enabled = false
@@ -42,6 +52,24 @@ func NewManager(path, envEnabled, envAccessKey string) *Manager {
 	}
 	m.config.Store(cfg)
 	return m
+}
+
+func normalizeConfig(cfg *RuntimeConfig) *RuntimeConfig {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.AllowedTools == nil {
+		cfg.AllowedTools = []string{}
+	}
+	switch cfg.ToolPolicy {
+	case ToolPolicyAll, ToolPolicyReadOnly, ToolPolicyAllowlist:
+	default:
+		cfg.ToolPolicy = ToolPolicyAll
+	}
+	if cfg.ToolPolicy != ToolPolicyAllowlist {
+		cfg.AllowedTools = []string{}
+	}
+	return cfg
 }
 
 // Current 返回当前配置快照。
@@ -56,6 +84,15 @@ func (m *Manager) Current() RuntimeConfig {
 // Update 校验并热更新配置，成功后持久化。
 // 不传密钥（空串）时保留旧密钥，方便开关切换与再次开启无需重填。
 func (m *Manager) Update(enabled bool, accessKey string) error {
+	return m.UpdatePolicy(enabled, accessKey, ToolPolicyAll, nil)
+}
+
+func (m *Manager) UpdatePolicy(
+	enabled bool,
+	accessKey string,
+	toolPolicy string,
+	allowedTools []string,
+) error {
 	key := strings.TrimSpace(accessKey)
 	if key == "" {
 		key = m.Current().AccessKey
@@ -63,7 +100,39 @@ func (m *Manager) Update(enabled bool, accessKey string) error {
 	if enabled && len(key) < 8 {
 		return errors.New("访问密钥至少 8 位")
 	}
-	cfg := &RuntimeConfig{Enabled: enabled, AccessKey: key}
+	policy := strings.TrimSpace(toolPolicy)
+	if policy == "" {
+		policy = m.Current().ToolPolicy
+	}
+	allowed := make([]string, 0, len(allowedTools))
+	seen := make(map[string]struct{})
+	for _, name := range allowedTools {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, duplicate := seen[name]; duplicate {
+			continue
+		}
+		seen[name] = struct{}{}
+		allowed = append(allowed, name)
+	}
+	switch policy {
+	case ToolPolicyAll, ToolPolicyReadOnly:
+		allowed = nil
+	case ToolPolicyAllowlist:
+		if len(allowed) == 0 {
+			return errors.New("allowlist 模式至少选择一个工具")
+		}
+	default:
+		return errors.New("工具权限仅支持 all / read_only / allowlist")
+	}
+	cfg := &RuntimeConfig{
+		Enabled:      enabled,
+		AccessKey:    key,
+		ToolPolicy:   policy,
+		AllowedTools: allowed,
+	}
 	m.config.Store(cfg)
 	return m.persist(cfg)
 }
@@ -84,7 +153,7 @@ func (m *Manager) load() *RuntimeConfig {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil
 	}
-	return &cfg
+	return normalizeConfig(&cfg)
 }
 
 func (m *Manager) persist(cfg *RuntimeConfig) error {

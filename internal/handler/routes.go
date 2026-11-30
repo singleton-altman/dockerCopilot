@@ -11,6 +11,7 @@ import (
 	container "github.com/onlyLTY/dockerCopilot/internal/handler/container"
 	icons "github.com/onlyLTY/dockerCopilot/internal/handler/icons"
 	image "github.com/onlyLTY/dockerCopilot/internal/handler/image"
+	network "github.com/onlyLTY/dockerCopilot/internal/handler/network"
 	progress "github.com/onlyLTY/dockerCopilot/internal/handler/progress"
 	releasewatch "github.com/onlyLTY/dockerCopilot/internal/handler/releasewatch"
 	version "github.com/onlyLTY/dockerCopilot/internal/handler/version"
@@ -59,6 +60,16 @@ func RegisterHandlers(server *rest.Server, serverCtx *svc.ServiceContext) {
 				Handler: container.RestartHandler(serverCtx),
 			},
 			{
+				Method:  http.MethodDelete,
+				Path:    "/container/:id",
+				Handler: container.RemoveHandler(serverCtx),
+			},
+			{
+				Method:  http.MethodPost,
+				Path:    "/container/:id/adopt",
+				Handler: container.AdoptHandler(serverCtx),
+			},
+			{
 				Method:  http.MethodPost,
 				Path:    "/container/:id/start",
 				Handler: container.StartHandler(serverCtx),
@@ -84,12 +95,29 @@ func RegisterHandlers(server *rest.Server, serverCtx *svc.ServiceContext) {
 				Handler: container.CancelUpdateHandler(serverCtx),
 			},
 			{
+				Method:  http.MethodPost,
+				Path:    "/container/:id/update/rollback",
+				Handler: container.RollbackUpdateHandler(serverCtx),
+			},
+			{
+				// Deprecated: 该 GET 会写备份文件，请用 POST /container/backup
 				Method:  http.MethodGet,
 				Path:    "/container/backup",
 				Handler: container.BackupHandler(serverCtx),
 			},
 			{
+				Method:  http.MethodPost,
+				Path:    "/container/backup",
+				Handler: container.BackupHandler(serverCtx),
+			},
+			{
+				// Deprecated: 该 GET 会写备份文件，请用 POST /container/backup2compose
 				Method:  http.MethodGet,
+				Path:    "/container/backup2compose",
+				Handler: container.Backup2composeHandler(serverCtx),
+			},
+			{
+				Method:  http.MethodPost,
 				Path:    "/container/backup2compose",
 				Handler: container.Backup2composeHandler(serverCtx),
 			},
@@ -142,16 +170,31 @@ func RegisterHandlers(server *rest.Server, serverCtx *svc.ServiceContext) {
 
 	server.AddRoutes(
 		[]rest.Route{
-			{
-				Method:  http.MethodDelete,
-				Path:    "/image/:id",
-				Handler: image.RemoveHandler(serverCtx),
-			},
-			{
-				Method:  http.MethodGet,
-				Path:    "/images",
-				Handler: image.ImagesListHandler(serverCtx),
-			},
+		{
+			Method:  http.MethodDelete,
+			Path:    "/image/:id",
+			Handler: image.RemoveHandler(serverCtx),
+		},
+		{
+			Method:  http.MethodPost,
+			Path:    "/images/prune",
+			Handler: image.PruneHandler(serverCtx),
+		},
+		{
+			Method:  http.MethodGet,
+			Path:    "/images",
+			Handler: image.ImagesListHandler(serverCtx),
+		},
+		{
+			Method:  http.MethodGet,
+			Path:    "/networks/orphans",
+			Handler: network.ListHandler(serverCtx),
+		},
+		{
+			Method:  http.MethodPost,
+			Path:    "/networks/orphans/clean",
+			Handler: network.CleanHandler(serverCtx),
+		},
 		},
 		rest.WithJwt(serverCtx.Config.Auth.AccessSecret),
 		rest.WithPrefix("/api"),
@@ -206,11 +249,16 @@ func RegisterHandlers(server *rest.Server, serverCtx *svc.ServiceContext) {
 				Path:    "/compose/rollback",
 				Handler: composefile.RollbackHandler(serverCtx),
 			},
-			{
-				Method:  http.MethodGet,
-				Path:    "/compose/trash",
-				Handler: composefile.TrashHandler(serverCtx),
-			},
+		{
+			Method:  http.MethodGet,
+			Path:    "/compose/trash",
+			Handler: composefile.TrashHandler(serverCtx),
+		},
+		{
+			Method:  http.MethodPost,
+			Path:    "/compose/trash/purge",
+			Handler: composefile.PurgeTrashHandler(serverCtx),
+		},
 			{
 				Method:  http.MethodPost,
 				Path:    "/compose/restore",

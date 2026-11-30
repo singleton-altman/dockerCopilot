@@ -3,6 +3,7 @@ package utiles
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,5 +81,34 @@ func TestAwaitContainerHealthyPersistentInspectError(t *testing.T) {
 	err := awaitContainerHealthy(context.Background(), fake, "new123", 300*time.Millisecond, 50*time.Millisecond)
 	if err == nil {
 		t.Fatal("expected failure when container state never confirmed")
+	}
+}
+
+func TestSelfSwapScript(t *testing.T) {
+	script := selfSwapScript("oldid", "dockercopilot3-bak-1", "newid", "dockercopilot3", false)
+	for _, want := range []string{
+		"docker stop -t 30 oldid",
+		"docker rename oldid dockercopilot3-bak-1",
+		"docker rename newid dockercopilot3",
+		"docker start dockercopilot3",
+		"MIGRATION_ROLLBACK",
+		"MIGRATION_OK",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("交换脚本缺少关键步骤: %s", want)
+		}
+	}
+	if strings.Contains(script, "docker rm dockercopilot3-bak-1") {
+		t.Fatalf("delOld=false 时不应删除备份容器")
+	}
+	if strings.Contains(script, "$(") && strings.Contains(script, "oldID") {
+		t.Fatalf("脚本应是生成后的字面量，不再引用 Go 变量")
+	}
+}
+
+func TestSelfSwapScriptDelOld(t *testing.T) {
+	script := selfSwapScript("oldid", "bak", "newid", "app", true)
+	if !strings.Contains(script, "docker rm bak") {
+		t.Fatalf("delOld=true 时应包含删除备份容器的步骤")
 	}
 }

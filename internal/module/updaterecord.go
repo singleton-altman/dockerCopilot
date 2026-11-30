@@ -21,15 +21,21 @@ const (
 	PhaseDone    = "done"
 	// PhaseCanceled 表示在拉取阶段被中断，容器未被任何改动。
 	PhaseCanceled = "canceled"
-	PhaseFailed   = "failed"
+	// PhaseMigrating 表示自更新已派发迁移器容器，服务将随交换重启；
+	// 本进程随后被停掉，结果由下次启动时的对账逻辑（migratorChecker）判定。
+	PhaseMigrating    = "migrating"
+	PhaseFailed       = "failed"
+	PhaseRollback     = "rollback"
+	PhaseRollbackDone = "rollback_done"
 )
 
 // 更新状态
 const (
-	StatusRunning   = "running"
-	StatusSucceeded = "succeeded"
-	StatusFailed    = "failed"
-	StatusCanceled  = "canceled"
+	StatusRunning    = "running"
+	StatusSucceeded  = "succeeded"
+	StatusFailed     = "failed"
+	StatusCanceled   = "canceled"
+	StatusRolledBack = "rolled_back"
 )
 
 // ContainerUpdateRecord 一次容器更新的状态记录，供列表展示与中断判断。
@@ -50,17 +56,23 @@ type ContainerUpdateRecord struct {
 	CreatedAt  time.Time `json:"createdAt"`
 	UpdatedAt  time.Time `json:"updatedAt"`
 	// CancelRequested 由取消接口置位，更新协程在拉取阶段检查。
-	CancelRequested bool `json:"-"`
+	CancelRequested          bool      `json:"-"`
+	RolledBackAt             time.Time `json:"rolledBackAt,omitempty"`
+	RolledBackNewContainerID string    `json:"rolledBackNewContainerId,omitempty"`
 }
 
 // UpdateRecordStore 更新记录存储。按容器名索引（更新期间容器名不变，ID 会变），
 // 同时保留最近的历史记录供列表展示。
 type UpdateRecordStore struct {
-	mu      sync.RWMutex
-	path    string
-	byName  map[string]*ContainerUpdateRecord
-	history []*ContainerUpdateRecord
-	loaded  bool
+	mu       sync.RWMutex
+	path     string
+	byName   map[string]*ContainerUpdateRecord
+	history  []*ContainerUpdateRecord
+	loaded   bool
+	onChange func(ContainerUpdateRecord)
+	// migratorChecker 由 svc 装配时注入（依赖 Docker）：
+	// 载入遗留的 running+migrating 记录时判定交换是否成功。
+	migratorChecker func(ContainerUpdateRecord) (bool, string)
 }
 
 const updateRecordHistoryLimit = 50
@@ -86,6 +98,7 @@ func (s *UpdateRecordStore) Begin(rec *ContainerUpdateRecord) {
 	rec.UpdatedAt = now
 	s.byName[rec.ContainerName] = rec
 	s.appendHistoryLocked(rec)
+	s.notifyLocked(*rec)
 	s.saveLocked()
 }
 
@@ -121,6 +134,7 @@ func (s *UpdateRecordStore) Update(name string, fn func(*ContainerUpdateRecord))
 	}
 	fn(rec)
 	rec.UpdatedAt = time.Now()
+	s.notifyLocked(*rec)
 	s.saveLocked()
 	return true
 }
@@ -153,8 +167,33 @@ func (s *UpdateRecordStore) IsCancelRequested(name string) bool {
 func (s *UpdateRecordStore) Clear(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if rec, ok := s.byName[name]; ok {
+		s.notifyLocked(*rec)
+	}
 	delete(s.byName, name)
 	s.saveLocked()
+}
+
+func (s *UpdateRecordStore) SetOnChange(fn func(ContainerUpdateRecord)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onChange = fn
+}
+
+// SetMigratorChecker 注入 migrator 交换结果的判定函数（依赖 Docker 客户端，svc 装配时设置）。
+// 判定返回 ok=true 时，遗留的 running+migrating 记录改判成功；否则按 detail 改判失败。
+func (s *UpdateRecordStore) SetMigratorChecker(fn func(ContainerUpdateRecord) (bool, string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.migratorChecker = fn
+}
+
+func (s *UpdateRecordStore) notifyLocked(record ContainerUpdateRecord) {
+	if s.onChange == nil {
+		return
+	}
+	callback := s.onChange
+	go callback(record)
 }
 
 // List 返回当前活跃记录 + 历史（去重，按创建时间倒序）。
@@ -209,11 +248,30 @@ func (s *UpdateRecordStore) ensureLoadedLocked() {
 	}
 	s.history = file.Records
 	for _, rec := range file.Records {
-		// 重启后不再有协程在跑：遗留的 running 记录视为失败，允许回撤。
+		// 重启后不再有协程在跑：遗留的 running 记录按阶段裁决。
+		// migrating 是自更新迁移器的遗留：用注入的 checker 判定交换结果
+		// （新容器在跑且镜像一致 = 成功）；其余阶段一律视为失败，允许回撤。
 		if rec.Status == StatusRunning {
-			rec.Status = StatusFailed
-			rec.Error = "服务重启，更新未完成"
-			rec.Phase = PhaseFailed
+			if rec.Phase == PhaseMigrating && s.migratorChecker != nil {
+				ok, detail := s.migratorChecker(*rec)
+				if ok {
+					rec.Status = StatusSucceeded
+					rec.Phase = PhaseDone
+					rec.Error = ""
+				} else {
+					rec.Status = StatusFailed
+					rec.Phase = PhaseFailed
+					if detail != "" {
+						rec.Error = "迁移器交换未完成: " + detail
+					} else {
+						rec.Error = "服务重启，迁移未完成"
+					}
+				}
+			} else {
+				rec.Status = StatusFailed
+				rec.Error = "服务重启，更新未完成"
+				rec.Phase = PhaseFailed
+			}
 		}
 		// history 按时间倒序存放，同一容器必须保留最新一条；
 		// 直接赋值会被后面的旧记录覆盖，导致回撤读到过期状态。

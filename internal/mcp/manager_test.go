@@ -88,6 +88,33 @@ func TestUpdateValidation(t *testing.T) {
 	}
 }
 
+func TestUpdatePolicy(t *testing.T) {
+	m := NewManager("", "false", "policy-key-123")
+	if err := m.UpdatePolicy(true, "", ToolPolicyReadOnly, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg := m.Current()
+	if cfg.ToolPolicy != ToolPolicyReadOnly || len(cfg.AllowedTools) != 0 {
+		t.Fatalf("cfg: %+v", cfg)
+	}
+
+	if err := m.UpdatePolicy(true, "", ToolPolicyAllowlist,
+		[]string{"list_containers", "list_containers", " list_images "}); err != nil {
+		t.Fatal(err)
+	}
+	cfg = m.Current()
+	if len(cfg.AllowedTools) != 2 || cfg.AllowedTools[0] != "list_containers" {
+		t.Fatalf("allowed: %+v", cfg.AllowedTools)
+	}
+
+	if err := m.UpdatePolicy(true, "", ToolPolicyAllowlist, nil); err == nil {
+		t.Fatal("empty allowlist must fail")
+	}
+	if err := m.UpdatePolicy(true, "", "unknown", nil); err == nil {
+		t.Fatal("unknown policy must fail")
+	}
+}
+
 func TestDisableKeepsKeyForReenable(t *testing.T) {
 	m := NewManager("", "true", "keep-key-12345")
 	if err := m.Update(false, ""); err != nil {
